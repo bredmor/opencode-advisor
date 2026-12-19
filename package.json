@@ -1,0 +1,43 @@
+{
+  "name": "opencode-advisor",
+  "version": "1.0.0",
+  "description": "OpenCode plugin that reviews tool use and final answers with an Advisor model.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bredmor/opencode-advisor.git"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./tui": "./src/tui.tsx"
+  },
+  "files": ["src"],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test",
+    "check": "npm run typecheck && npm test",
+    "logs": "node src/logs.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.6.3"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "devDependencies": {
+    "@opencode/client": "2.6.3",
+    "@opencode/theme": "^2.6.3",
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "@types/node": "^24.19.5",
+    "solid-js": "^1.9.0",
+    "typescript": "^5.9.0"
+  }
+}
