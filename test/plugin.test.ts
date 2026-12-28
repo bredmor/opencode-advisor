@@ -42,6 +42,7 @@ interface MockToolDefinition {
   name: string;
   description: string;
   input: unknown;
+  options?: unknown;
   execute: (input: unknown, context: Record<string, unknown>) => Promise<Record<string, unknown>>;
 }
 
@@ -83,7 +84,7 @@ interface Harness {
   tool(
     name: string,
     input: unknown,
-    options?: { sessionID?: string; messageID?: string },
+    options?: { sessionID?: string; messageID?: string; callID?: string },
   ): Promise<Record<string, unknown>>;
   httpRequest(input: {
     sessionID?: string;
@@ -98,6 +99,18 @@ interface Harness {
     status: number;
     body?: string;
   }): Promise<void>;
+  wsSend(input: {
+    sessionID?: string;
+    kind?: string;
+    model?: MockModelRef;
+    frame: string;
+  }): Promise<string>;
+  wsReceive(input: {
+    sessionID?: string;
+    kind?: string;
+    model?: MockModelRef;
+    frame: string;
+  }): Promise<string>;
   retry(input: { sessionID?: string; attempt?: number }): Promise<MockRetryDecision>;
   permission(event: MockPermission): Promise<void>;
   emitEvent(event: unknown): Promise<void>;
@@ -233,10 +246,15 @@ async function createHarness(
         tools:
           input.tools ??
           Object.fromEntries(
-            [...tools.values()].map((tool) => [
-              tool.name,
-              { description: tool.description, input: tool.input },
-            ]),
+            [...tools.values()]
+              .filter(
+                (tool) =>
+                  (tool.options as { codemode?: unknown } | undefined)?.codemode === false,
+              )
+              .map((tool) => [
+                tool.name,
+                { description: tool.description, input: tool.input },
+              ]),
           ),
       };
       await hook(event as unknown as Record<string, unknown>);
@@ -249,7 +267,7 @@ async function createHarness(
         sessionID: options.sessionID ?? "root",
         agent: "build",
         messageID: options.messageID ?? "m1",
-        id: "call_1",
+        id: options.callID ?? "call_1",
         progress: async () => {},
         signal: new AbortController().signal,
         tool: { call: async () => ({}) },
@@ -290,6 +308,38 @@ async function createHarness(
         response: new Response(input.body ?? null, { status: input.status }),
       };
       await hook(event as unknown as Record<string, unknown>);
+    },
+    async wsSend(input) {
+      const hook = sessionHooks.get("experimental.ws.send");
+      assert.ok(hook, "experimental.ws.send hook registered");
+      const event = {
+        sessionID: input.sessionID ?? "root",
+        kind: input.kind ?? "primary",
+        model: input.model ?? {
+          providerID: "provider",
+          id: "review-model",
+          variant: "fast",
+        },
+        frame: input.frame,
+      };
+      await hook(event as unknown as Record<string, unknown>);
+      return event.frame;
+    },
+    async wsReceive(input) {
+      const hook = sessionHooks.get("experimental.ws.receive");
+      assert.ok(hook, "experimental.ws.receive hook registered");
+      const event = {
+        sessionID: input.sessionID ?? "root",
+        kind: input.kind ?? "primary",
+        model: input.model ?? {
+          providerID: "provider",
+          id: "review-model",
+          variant: "fast",
+        },
+        frame: input.frame,
+      };
+      await hook(event as unknown as Record<string, unknown>);
+      return event.frame;
     },
     async retry(input) {
       const hook = sessionHooks.get("retry");
@@ -520,6 +570,80 @@ function toasts(harness: Harness): Record<string, unknown>[] {
 
 async function requestBody(request: Request): Promise<Record<string, unknown>> {
   return JSON.parse(await request.text()) as Record<string, unknown>;
+}
+
+const WS_REQUEST_BODY = {
+  type: "response.create",
+  input: [{ role: "user", content: "Task" }],
+  tools: [{ type: "function", name: "advisor_submit_answer" }],
+};
+
+function wsRequestFrame(overrides: Record<string, unknown> = {}): string {
+  return JSON.stringify({ ...WS_REQUEST_BODY, ...overrides });
+}
+
+async function sendHiddenSubmitFrames(
+  harness: Harness,
+  answer: string,
+  options: { sessionID?: string; itemID?: string; callID?: string } = {},
+): Promise<{ itemID: string; callID: string; args: string }> {
+  const itemID = options.itemID ?? "fc_submit";
+  const callID = options.callID ?? "call_submit";
+  const args = JSON.stringify({ answer });
+  const sessionID = options.sessionID;
+  const frames = [
+    JSON.stringify({ type: "response.created", response: { id: "resp_test" } }),
+    JSON.stringify({
+      type: "response.output_item.added",
+      item: {
+        type: "function_call",
+        id: itemID,
+        call_id: callID,
+        name: "advisor_submit_answer",
+        arguments: "",
+      },
+    }),
+    JSON.stringify({
+      type: "response.function_call_arguments.delta",
+      item_id: itemID,
+      delta: args,
+    }),
+    JSON.stringify({
+      type: "response.function_call_arguments.done",
+      item_id: itemID,
+      arguments: args,
+    }),
+    JSON.stringify({
+      type: "response.output_item.done",
+      item: {
+        type: "function_call",
+        id: itemID,
+        call_id: callID,
+        name: "advisor_submit_answer",
+        arguments: args,
+      },
+    }),
+    JSON.stringify({
+      type: "response.completed",
+      response: {
+        id: "resp_test",
+        output: [
+          {
+            type: "function_call",
+            id: itemID,
+            call_id: callID,
+            name: "advisor_submit_answer",
+            arguments: args,
+          },
+        ],
+      },
+    }),
+  ];
+  let lastFrame = "";
+  for (const frame of frames) {
+    lastFrame = await harness.wsReceive({ sessionID, frame });
+  }
+  return { itemID, callID, args };
 }
 
 function allowShell(harness: Harness, command: string): Promise<void> {
@@ -1352,4 +1476,269 @@ test("unrelated 400 responses do not disable forcing or trigger a retry", async 
 
   const after = await requestBody(await harness.httpRequest({ body }));
   assert.equal(after.tool_choice, "required");
+});
+
+test("websocket request forcing gates tool choice and releases after approval or failure", async () => {
+  const harness = await createHarness();
+  const frame = wsRequestFrame();
+
+  assert.equal(
+    (JSON.parse(await harness.wsSend({ frame })) as Record<string, unknown>).tool_choice,
+    "required",
+  );
+
+  const title = JSON.parse(await harness.wsSend({ frame, kind: "title" })) as Record<
+    string,
+    unknown
+  >;
+  assert.equal(title.tool_choice, undefined);
+
+  const inherited = JSON.parse(
+    await harness.wsSend({
+      frame: JSON.stringify({
+        type: "response.create",
+        input: [{ role: "user", content: "Continue" }],
+        previous_response_id: "resp_previous",
+      }),
+    }),
+  ) as Record<string, unknown>;
+  assert.equal(inherited.tool_choice, "required");
+
+  await harness.command("root", "off");
+  assert.equal(
+    (JSON.parse(await harness.wsSend({ frame })) as Record<string, unknown>).tool_choice,
+    undefined,
+  );
+  await harness.command("root", "on");
+
+  await harness.tool("advisor_submit_answer", { answer: "Done." });
+  assert.equal(
+    (JSON.parse(await harness.wsSend({ frame })) as Record<string, unknown>).tool_choice,
+    undefined,
+  );
+
+  const failing = await createHarness();
+  failing.setAdvisor(() => {
+    throw new Error("down");
+  });
+  await failing.tool("advisor_submit_answer", { answer: "Draft." });
+  assert.equal(
+    (JSON.parse(await failing.wsSend({ frame })) as Record<string, unknown>).tool_choice,
+    undefined,
+  );
+});
+
+test("rejected websocket tool choice disables forcing and retries once", async () => {
+  const harness = await createHarness();
+  const frame = wsRequestFrame();
+
+  assert.equal(
+    (JSON.parse(await harness.wsSend({ frame })) as Record<string, unknown>).tool_choice,
+    "required",
+  );
+  await harness.wsReceive({
+    frame: JSON.stringify({ type: "error", error: { message: "Invalid tool_choice" } }),
+  });
+  assert.deepEqual(await harness.retry({ attempt: 1 }), { retry: true, delay: 0 });
+
+  assert.equal(
+    (JSON.parse(await harness.wsSend({ frame })) as Record<string, unknown>).tool_choice,
+    undefined,
+  );
+  const otherModel = JSON.parse(
+    await harness.wsSend({
+      frame,
+      model: { providerID: "provider", id: "alternate-model" },
+    }),
+  ) as Record<string, unknown>;
+  assert.equal(otherModel.tool_choice, "required");
+});
+
+test("websocket receive redacts and captures advisor submit arguments", async () => {
+  const harness = await createHarness();
+  harness.setMessages([userMessage("u1", "Task")]);
+  await harness.wsSend({ frame: wsRequestFrame() });
+
+  const itemID = "fc_submit";
+  const callID = "call_submit";
+  const full = JSON.stringify({ answer: "Final answer." });
+
+  await harness.wsReceive({
+    frame: JSON.stringify({ type: "response.created", response: { id: "resp_1" } }),
+  });
+  const added = JSON.parse(
+    await harness.wsReceive({
+      frame: JSON.stringify({
+        type: "response.output_item.added",
+        item: {
+          type: "function_call",
+          id: itemID,
+          call_id: callID,
+          name: "advisor_submit_answer",
+          arguments: "",
+        },
+      }),
+    }),
+  ) as { item: Record<string, unknown> };
+  assert.equal(added.item.arguments, '{"answer":"[withheld]"}');
+
+  const delta = JSON.parse(
+    await harness.wsReceive({
+      frame: JSON.stringify({
+        type: "response.function_call_arguments.delta",
+        item_id: itemID,
+        delta: full,
+      }),
+    }),
+  ) as Record<string, unknown>;
+  assert.equal(delta.delta, "");
+
+  const done = JSON.parse(
+    await harness.wsReceive({
+      frame: JSON.stringify({
+        type: "response.function_call_arguments.done",
+        item_id: itemID,
+        arguments: full,
+      }),
+    }),
+  ) as Record<string, unknown>;
+  assert.equal(done.arguments, '{"answer":"[withheld]"}');
+
+  const itemDone = JSON.parse(
+    await harness.wsReceive({
+      frame: JSON.stringify({
+        type: "response.output_item.done",
+        item: {
+          type: "function_call",
+          id: itemID,
+          call_id: callID,
+          name: "advisor_submit_answer",
+          arguments: full,
+        },
+      }),
+    }),
+  ) as { item: Record<string, unknown> };
+  assert.equal(itemDone.item.arguments, '{"answer":"[withheld]"}');
+
+  const otherTool = JSON.parse(
+    await harness.wsReceive({
+      frame: JSON.stringify({
+        type: "response.output_item.added",
+        item: {
+          type: "function_call",
+          id: "fc_other",
+          call_id: "call_other",
+          name: "shell",
+          arguments: '{"command":"ls"}',
+        },
+      }),
+    }),
+  ) as { item: Record<string, unknown> };
+  assert.equal(otherTool.item.arguments, '{"command":"ls"}');
+  const otherDelta = JSON.parse(
+    await harness.wsReceive({
+      frame: JSON.stringify({
+        type: "response.function_call_arguments.delta",
+        item_id: "fc_other",
+        delta: "x",
+      }),
+    }),
+  ) as Record<string, unknown>;
+  assert.equal(otherDelta.delta, "x");
+
+  const completed = JSON.parse(
+    await harness.wsReceive({
+      frame: JSON.stringify({
+        type: "response.completed",
+        response: {
+          id: "resp_1",
+          output: [
+            {
+              type: "function_call",
+              id: itemID,
+              call_id: callID,
+              name: "advisor_submit_answer",
+              arguments: full,
+            },
+          ],
+        },
+      }),
+    }),
+  ) as { response: { output: Record<string, unknown>[] } };
+  assert.equal(completed.response.output[0]!.arguments, '{"answer":"[withheld]"}');
+
+  const result = await harness.tool(
+    "advisor_submit_answer",
+    { answer: "[withheld]" },
+    { callID },
+  );
+  assert.match(String(result.content), /approved/i);
+  assert.equal(harness.generated.length, 1);
+  assert.match(harness.generated[0]!.prompt, /## Draft response\nFinal answer\./);
+
+  await harness.wsSend({ frame: wsRequestFrame() });
+  const passthrough = JSON.parse(
+    await harness.wsReceive({
+      frame: JSON.stringify({
+        type: "response.output_item.added",
+        item: {
+          type: "function_call",
+          id: "fc_after",
+          call_id: "call_after",
+          name: "advisor_submit_answer",
+          arguments: full,
+        },
+      }),
+    }),
+  ) as { item: Record<string, unknown> };
+  assert.equal(passthrough.item.arguments, full);
+});
+
+test("websocket placeholder without a captured answer is rejected", async () => {
+  const harness = await createHarness();
+  await harness.wsSend({ frame: wsRequestFrame() });
+
+  const result = await harness.tool("advisor_submit_answer", { answer: "[withheld]" });
+  assert.match(String(result.content), /Provide the complete final answer/);
+  assert.equal(harness.generated.length, 0);
+});
+
+test("websocket review revision injects the withheld draft and approval releases verbatim", async () => {
+  const harness = await createHarness();
+  harness.setMessages([userMessage("u1", "Task")]);
+  const replies = [
+    '{"verdict":"revise","feedback":"Be more specific."}',
+    '{"verdict":"approve","feedback":""}',
+  ];
+  harness.setAdvisor(() => replies.shift()!);
+
+  await harness.wsSend({ frame: wsRequestFrame() });
+  const first = await sendHiddenSubmitFrames(harness, "First draft.");
+  const revised = await harness.tool(
+    "advisor_submit_answer",
+    { answer: "[withheld]" },
+    { callID: first.callID },
+  );
+  assert.match(String(revised.content), /Be more specific\./);
+
+  let context = await harness.context("root");
+  assert.ok(context.tools["advisor_submit_answer"]);
+  assert.ok(context.system.some((part) => part.text.includes("First draft.")));
+
+  await harness.wsSend({ frame: wsRequestFrame() });
+  const second = await sendHiddenSubmitFrames(harness, "Second draft.", {
+    itemID: "fc_submit_2",
+    callID: "call_submit_2",
+  });
+  const approved = await harness.tool(
+    "advisor_submit_answer",
+    { answer: "[withheld]" },
+    { callID: second.callID },
+  );
+  assert.match(String(approved.content), /approved/i);
+
+  context = await harness.context("root");
+  assert.equal(Object.keys(context.tools).length, 0);
+  assert.ok(context.system.some((part) => part.text.includes("Second draft.")));
+  assert.ok(context.system.some((part) => part.text.includes("verbatim")));
 });

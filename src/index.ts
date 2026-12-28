@@ -41,14 +41,24 @@ interface TurnState {
   lastReviewed?: string;
   releasedDraft?: string;
   approvedDraft?: string;
+  previousDraft?: string;
   forceApplied?: boolean;
   forceRejected?: boolean;
+  wsGate?: boolean;
+  wsHasSubmitTool?: boolean;
+}
+
+interface SubmitItemState {
+  callID?: string;
+  raw: string;
 }
 
 const SUBMIT_TOOL_NAME = "advisor_submit_answer";
+const WITHHELD_ANSWER = "[withheld]";
+const WITHHELD_SUBMIT_ARGS = JSON.stringify({ answer: WITHHELD_ANSWER });
 const SUBMIT_TOOL_DESCRIPTION =
-  "Submit the complete final answer for Advisor review before finishing the turn. Call this only when the final answer is ready.";
-const SUBMIT_TOOL_INSTRUCTIONS = `Advisor mode is active for this session. Do not provide your final answer as normal assistant text. When you are ready to give the final answer, call the "${SUBMIT_TOOL_NAME}" tool with the complete final answer text. Intermediate progress updates while using other tools are fine, but the final answer must be submitted through the tool. If the tool returns revision feedback, revise your answer and call "${SUBMIT_TOOL_NAME}" again with the complete revised answer. If the tool approves your answer, your next message must contain only the approved answer text, verbatim. If the tool says Advisor review is unavailable or the revision limit was reached, finish with your best final answer.`;
+  "Submit the complete final answer for Advisor review before finishing the turn. Write the complete final answer in the answer field and call this only when it is ready.";
+const SUBMIT_TOOL_INSTRUCTIONS = `Advisor mode is active for this session. You may write brief progress commentary as normal assistant text while working. Do not provide your final answer as normal assistant text. When you are ready to give the final answer, call the "${SUBMIT_TOOL_NAME}" tool and put the complete final answer in its answer field. Never repeat the final answer in commentary text. If the tool returns revision feedback, revise your answer and call "${SUBMIT_TOOL_NAME}" again with the complete revised answer. If the tool approves your answer, your next message must contain only the approved answer text, verbatim. If the tool says Advisor review is unavailable or the revision limit was reached, finish with your best final answer.`;
 
 interface DenialRecord {
   readonly action: string;
@@ -84,7 +94,7 @@ function modelKey(model: { providerID: string; id: string; variant?: string }): 
   return `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ""}`;
 }
 
-function containsSubmitTool(tools: unknown): boolean {
+function toolsContainSubmitTool(tools: unknown): boolean {
   if (!Array.isArray(tools)) return false;
   return tools.some((tool) => {
     if (!isRecord(tool)) return false;
@@ -99,8 +109,21 @@ function containsSubmitTool(tools: unknown): boolean {
   });
 }
 
-function forceToolChoice(body: unknown): Record<string, unknown> | undefined {
-  if (!isRecord(body) || !containsSubmitTool(body.tools)) return undefined;
+function containsSubmitTool(body: unknown): boolean {
+  if (!isRecord(body)) return false;
+  if (toolsContainSubmitTool(body.tools)) return true;
+  if (!Array.isArray(body.input)) return false;
+  return body.input.some(
+    (item) =>
+      isRecord(item) && item.type === "additional_tools" && toolsContainSubmitTool(item.tools),
+  );
+}
+
+function forceToolChoice(
+  body: unknown,
+  assumeSubmitTool = false,
+): Record<string, unknown> | undefined {
+  if (!isRecord(body) || (!assumeSubmitTool && !containsSubmitTool(body))) return undefined;
   if (body.tool_choice !== undefined || body.toolConfig !== undefined) return undefined;
 
   if (Array.isArray(body.contents)) {
@@ -121,6 +144,38 @@ function forceToolChoice(body: unknown): Record<string, unknown> | undefined {
 }
 
 const TOOL_CHOICE_ERROR = /tool[_\s-]?(?:choice|config)|function[_\s-]?calling/i;
+
+function parseJsonRecord(text: string): Record<string, unknown> | undefined {
+  try {
+    const value: unknown = JSON.parse(text);
+    return isRecord(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isSubmitToolItem(item: unknown): item is Record<string, unknown> {
+  return isRecord(item) && item.type === "function_call" && item.name === SUBMIT_TOOL_NAME;
+}
+
+function parseCapturedAnswer(raw: string): string | undefined {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (isRecord(value) && typeof value.answer === "string") return value.answer;
+  } catch {
+    // Partial or malformed tool arguments.
+  }
+  return undefined;
+}
+
+function isToolChoiceErrorEvent(event: Record<string, unknown>): boolean {
+  if (event.type !== "error" && event.type !== "response.failed") return false;
+  try {
+    return TOOL_CHOICE_ERROR.test(JSON.stringify(event));
+  } catch {
+    return false;
+  }
+}
 
 function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -175,6 +230,9 @@ export default Plugin.define({
     const denials = new Map<string, DenialState>();
     const sessionRoots = new Map<string, string>();
     const unsupportedForceModels = new Set<string>();
+    const submitItemStates = new Map<string, SubmitItemState>();
+    const submitCaptures = new Map<string, string>();
+    const latestSubmitCapture = new Map<string, string>();
     const projectDirectories = [
       ...new Set(
         [ctx.location.directory, ctx.location.project.directory, ctx.location.project.canonical].filter(
@@ -314,6 +372,119 @@ export default Plugin.define({
         turns.set(sessionID, state);
       }
       return state;
+    }
+
+    function submitScopeKey(sessionID: string, id: string): string {
+      return `${sessionID}:${id}`;
+    }
+
+    function clearSubmitItemStates(sessionID: string): void {
+      const prefix = `${sessionID}:`;
+      for (const key of submitItemStates.keys()) {
+        if (key.startsWith(prefix)) submitItemStates.delete(key);
+      }
+    }
+
+    function clearSubmitState(sessionID: string): void {
+      latestSubmitCapture.delete(sessionID);
+      const prefix = `${sessionID}:`;
+      for (const map of [submitItemStates, submitCaptures]) {
+        for (const key of map.keys()) {
+          if (key.startsWith(prefix)) map.delete(key);
+        }
+      }
+    }
+
+    function syncSubmitCapture(sessionID: string, state: SubmitItemState): void {
+      if (state.callID) {
+        submitCaptures.set(submitScopeKey(sessionID, state.callID), state.raw);
+      }
+      if (state.raw) latestSubmitCapture.set(sessionID, state.raw);
+    }
+
+    function recordSubmitItem(
+      sessionID: string,
+      item: Record<string, unknown>,
+      raw: string | undefined,
+    ): SubmitItemState {
+      const itemID = typeof item.id === "string" ? item.id : undefined;
+      const callID = typeof item.call_id === "string" ? item.call_id : undefined;
+      const key = itemID ? submitScopeKey(sessionID, itemID) : undefined;
+      const state = (key ? submitItemStates.get(key) : undefined) ?? { raw: "" };
+      if (callID) state.callID = callID;
+      if (raw !== undefined) state.raw = raw;
+      if (itemID) submitItemStates.set(submitScopeKey(sessionID, itemID), state);
+      syncSubmitCapture(sessionID, state);
+      return state;
+    }
+
+    function rewriteSubmitArguments(
+      parsed: Record<string, unknown>,
+      sessionID: string,
+    ): boolean {
+      const type = parsed.type;
+      if (type === "response.output_item.added" || type === "response.output_item.done") {
+        const item = parsed.item;
+        if (!isRecord(item) || item.type !== "function_call" || item.name !== SUBMIT_TOOL_NAME) {
+          return false;
+        }
+        const raw = typeof item.arguments === "string" ? item.arguments : undefined;
+        recordSubmitItem(sessionID, item, raw);
+        item.arguments = WITHHELD_SUBMIT_ARGS;
+        return true;
+      }
+      if (type === "response.function_call_arguments.delta") {
+        const itemID = typeof parsed.item_id === "string" ? parsed.item_id : undefined;
+        const state = itemID
+          ? submitItemStates.get(submitScopeKey(sessionID, itemID))
+          : undefined;
+        if (!state || typeof parsed.delta !== "string") return false;
+        state.raw += parsed.delta;
+        syncSubmitCapture(sessionID, state);
+        parsed.delta = "";
+        return true;
+      }
+      if (type === "response.function_call_arguments.done") {
+        const itemID = typeof parsed.item_id === "string" ? parsed.item_id : undefined;
+        const state = itemID
+          ? submitItemStates.get(submitScopeKey(sessionID, itemID))
+          : undefined;
+        if (!state) return false;
+        if (typeof parsed.arguments === "string") state.raw = parsed.arguments;
+        syncSubmitCapture(sessionID, state);
+        parsed.arguments = WITHHELD_SUBMIT_ARGS;
+        return true;
+      }
+      if (type === "response.completed" || type === "response.incomplete") {
+        const response = parsed.response;
+        if (!isRecord(response) || !Array.isArray(response.output)) return false;
+        let changed = false;
+        for (const item of response.output) {
+          if (!isSubmitToolItem(item)) continue;
+          const raw = typeof item.arguments === "string" ? item.arguments : undefined;
+          recordSubmitItem(sessionID, item, raw);
+          item.arguments = WITHHELD_SUBMIT_ARGS;
+          changed = true;
+        }
+        return changed;
+      }
+      return false;
+    }
+
+    function takeSubmitCapture(sessionID: string, callID?: string): string | undefined {
+      let raw: string | undefined;
+      if (callID) {
+        const key = submitScopeKey(sessionID, callID);
+        raw = submitCaptures.get(key);
+        if (raw !== undefined) submitCaptures.delete(key);
+      }
+      if (raw === undefined && turns.get(sessionID)?.wsGate) {
+        raw = latestSubmitCapture.get(sessionID);
+      }
+      if (raw !== undefined && latestSubmitCapture.get(sessionID) === raw) {
+        latestSubmitCapture.delete(sessionID);
+      }
+      return raw;
     }
 
     function resetDenials(sessionID: string): void {
@@ -488,9 +659,15 @@ export default Plugin.define({
       rawInput: unknown,
       sessionID: string,
       messageID: string,
+      callID?: string,
     ): Promise<{ content: string }> {
       const value = isRecord(rawInput) ? rawInput : {};
-      const answer = typeof value.answer === "string" ? value.answer : "";
+      const capturedRaw = takeSubmitCapture(sessionID, callID);
+      const capturedAnswer =
+        capturedRaw !== undefined ? parseCapturedAnswer(capturedRaw) : undefined;
+      const inputAnswer = typeof value.answer === "string" ? value.answer : "";
+      const answer =
+        capturedAnswer ?? (inputAnswer === WITHHELD_ANSWER ? "" : inputAnswer);
       if (!answer.trim()) {
         return { content: 'Provide the complete final answer in the "answer" field.' };
       }
@@ -511,6 +688,7 @@ export default Plugin.define({
         turn.approvedDraft !== undefined &&
         normalizeDraft(turn.approvedDraft) === normalizeDraft(answer)
       ) {
+        turn.previousDraft = undefined;
         turn.releasedDraft = answer;
         return {
           content: "Advisor already approved this answer. Send it as your final message, verbatim, with no extra commentary.",
@@ -529,6 +707,7 @@ export default Plugin.define({
           "Final answer review skipped",
           "Advisor is enabled but no model is configured; the final answer was not reviewed.",
         );
+        turn.previousDraft = undefined;
         turn.releasedDraft = answer;
         return { content: "Advisor review is unavailable because no model is configured. Finish with your answer." };
       }
@@ -544,6 +723,7 @@ export default Plugin.define({
           "Final answer review unavailable",
           `Could not read the transcript: ${formatError(error)}`,
         );
+        turn.previousDraft = undefined;
         turn.releasedDraft = answer;
         return { content: "Advisor could not read the transcript, so the answer was not reviewed. Finish with your answer." };
       }
@@ -563,12 +743,14 @@ export default Plugin.define({
           "Final answer review unavailable",
           `Could not review the final answer: ${formatError(error)}`,
         );
+        turn.previousDraft = undefined;
         turn.releasedDraft = answer;
         return { content: "Advisor could not review this answer, so the turn may finish. Finish with your answer." };
       }
 
       if (review.verdict === "approve") {
         turn.approvedDraft = answer;
+        turn.previousDraft = undefined;
         turn.releasedDraft = answer;
         await appendLog(
           session.rootSessionID,
@@ -583,6 +765,7 @@ export default Plugin.define({
       }
 
       if (turn.rounds >= config.maxRevisionRounds) {
+        turn.previousDraft = undefined;
         turn.releasedDraft = answer;
         await toast(
           sessionID,
@@ -601,6 +784,7 @@ export default Plugin.define({
       }
 
       turn.releasedDraft = undefined;
+      turn.previousDraft = answer;
       turn.rounds += 1;
       await appendLog(
         session.rootSessionID,
@@ -628,8 +812,9 @@ export default Plugin.define({
           required: ["answer"],
           additionalProperties: false,
         },
+        options: { codemode: false },
         execute: async (input, context) =>
-          await submitFinalAnswer(input, context.sessionID, context.messageID),
+          await submitFinalAnswer(input, context.sessionID, context.messageID, context.id),
       });
     });
 
@@ -645,8 +830,24 @@ export default Plugin.define({
         delete event.tools[SUBMIT_TOOL_NAME];
         return;
       }
+      const turn = turns.get(event.sessionID);
+      if (turn?.releasedDraft !== undefined) {
+        for (const name of Object.keys(event.tools)) delete event.tools[name];
+        event.system.push({
+          type: "text",
+          text: `The turn may finish now. Send the following final answer verbatim as your only message, with no extra commentary and no tool calls:\n\n${turn.releasedDraft}`,
+        });
+        return;
+      }
       if (event.tools[SUBMIT_TOOL_NAME]) {
         event.system.push({ type: "text", text: SUBMIT_TOOL_INSTRUCTIONS });
+        if (turn?.previousDraft !== undefined) {
+          event.system.push({
+            type: "text",
+            text: `Your previous final-answer draft was withheld from the transcript:\n\n${turn.previousDraft}\n\nApply the Advisor feedback and call ${SUBMIT_TOOL_NAME} again with the complete revised answer in its answer field.`,
+          });
+          turn.previousDraft = undefined;
+        }
       }
     });
 
@@ -707,6 +908,72 @@ export default Plugin.define({
       turn.forceRejected = true;
     });
 
+    await ctx.session.hook("experimental.ws.send", async (event) => {
+      if (event.kind !== "primary") return;
+      const existing = turns.get(event.sessionID);
+      if (existing) {
+        existing.forceApplied = false;
+        existing.forceRejected = false;
+      }
+      const frame = parseJsonRecord(event.frame);
+      if (!frame) {
+        const current = turns.get(event.sessionID);
+        if (current) current.wsGate = false;
+        return;
+      }
+
+      let session: ResolvedSession;
+      try {
+        session = await resolveSession(event.sessionID);
+      } catch {
+        const current = turns.get(event.sessionID);
+        if (current) current.wsGate = false;
+        return;
+      }
+      const turn = turnState(event.sessionID);
+      if (!session.state.enabled) {
+        turn.wsGate = false;
+        return;
+      }
+      turn.wsGate = turn.releasedDraft === undefined;
+      if (!turn.wsGate) return;
+
+      const directSubmit = containsSubmitTool(frame);
+      const inheritedSubmit =
+        !directSubmit &&
+        frame.previous_response_id !== undefined &&
+        turn.wsHasSubmitTool === true;
+      turn.wsHasSubmitTool = directSubmit || inheritedSubmit;
+      if (unsupportedForceModels.has(modelKey(event.model))) return;
+
+      const forced = forceToolChoice(frame, inheritedSubmit);
+      if (!forced) return;
+      event.frame = JSON.stringify(forced);
+      turn.forceApplied = true;
+    });
+
+    await ctx.session.hook("experimental.ws.receive", async (event) => {
+      if (event.kind !== "primary") return;
+      const parsed = parseJsonRecord(event.frame);
+      if (!parsed) return;
+      const turn = turns.get(event.sessionID);
+
+      if (turn?.forceApplied && isToolChoiceErrorEvent(parsed)) {
+        unsupportedForceModels.add(modelKey(event.model));
+        turn.forceRejected = true;
+        turn.forceApplied = false;
+      }
+
+      if (parsed.type === "response.created") {
+        clearSubmitItemStates(event.sessionID);
+        latestSubmitCapture.delete(event.sessionID);
+      }
+      if (!turn?.wsGate) return;
+      if (rewriteSubmitArguments(parsed, event.sessionID)) {
+        event.frame = JSON.stringify(parsed);
+      }
+    });
+
     await ctx.session.hook("retry", (event) => {
       const turn = turns.get(event.sessionID);
       if (!turn?.forceRejected) return;
@@ -717,6 +984,7 @@ export default Plugin.define({
     await ctx.session.hook("prompt", (event) => {
       turns.delete(event.sessionID);
       resetDenials(event.sessionID);
+      clearSubmitState(event.sessionID);
     });
 
     await ctx.session.hook("experimental.idle", async (event) => {
@@ -1070,6 +1338,7 @@ export default Plugin.define({
             for (const id of removed) {
               denials.delete(id);
               turns.delete(id);
+              clearSubmitState(id);
               sessionRoots.delete(id);
             }
             if (isRootDeletion) {

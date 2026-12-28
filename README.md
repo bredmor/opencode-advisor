@@ -46,6 +46,7 @@ being reviewed.
 - `revise` logs the feedback and tells the model to revise and call `advisor_submit_answer` again. Revision rounds are capped by `maxRevisionRounds` (default `2`).
 - When tool submissions hit the revision limit, the draft is released, a warning toast is shown, the limit is logged, and the model is told it may finish without approval.
 - If `model` is missing, or the transcript or review fails, Advisor warns, logs skipped/unavailable, and lets the turn finish.
+- On release, the next request receives the released draft with an instruction to send it verbatim, and its tools are removed so the turn finishes as text.
 
 #### Fallback
 The `experimental.idle` hook reviews normal assistant text when the model bypasses the submit tool or changes an approved answer.
@@ -125,5 +126,11 @@ npm run logs
 
 ## Known limitations
 
-- Forced tool choice depends on the raw provider HTTP body format: WebSocket transports, unrecognized protocols, and models/providers that reject forced tool choice fall back to an instruction enforced gate (after one unforced retry when an HTTP 400/422 error mentions tool choice or function calling). In those cases a model can still ignore the instruction and emit the standard final text, which is only reviewed by the post-turn fallback after it is displayed. While forcing is active, every primary request must call a tool. The submitted draft is also sent as tool-call input and may be visible in the session UI before approval.
+- Forced tool choice only works with supported request formats, matched by request shape rather than provider name:
+  - Anthropic Messages (`tools[].input_schema`, with thinking disabled)
+  - Gemini (`contents` with `functionDeclarations`)
+  - OpenAI Chat Completions (`messages` with `tools[].function`)
+  - OpenAI Responses (`input` with `tools[].name`, including WebSocket `response.create` frames)
+  If unsupported, Advisor uses instructions only, so the model can still emit final text - the review will then occur afterward and display the revised final answer, if a revision is needed.
+
 - Decision quality depends on the configured `decisionModel` and `model`. You should test models against your own workload.

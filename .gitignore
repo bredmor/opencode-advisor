@@ -1,7 +1,7 @@
 node_modules/
 coverage/
 dist/
-.tmp-tui-test-*/
+.idea/
 *.log
 *.tgz
 .env
