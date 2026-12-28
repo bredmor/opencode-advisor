@@ -46,7 +46,7 @@ being reviewed.
 - `revise` logs the feedback and tells the model to revise and call `advisor_submit_answer` again. Revision rounds are capped by `maxRevisionRounds` (default `2`).
 - When tool submissions hit the revision limit, the draft is released, a warning toast is shown, the limit is logged, and the model is told it may finish without approval.
 - If `model` is missing, or the transcript or review fails, Advisor warns, logs skipped/unavailable, and lets the turn finish.
-- On release, the next request receives the released draft with an instruction to send it verbatim, and its tools are removed so the turn finishes as text.
+- On release, the next request receives the released draft with an instruction to send it verbatim.
 
 #### Fallback
 The `experimental.idle` hook reviews normal assistant text when the model bypasses the submit tool or changes an approved answer.

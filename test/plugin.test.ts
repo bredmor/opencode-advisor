@@ -50,6 +50,10 @@ interface MockContextEvent {
   sessionID: string;
   system: { type: string; text: string }[];
   tools: Record<string, { description: string; input: unknown }>;
+  messages: {
+    type?: string;
+    content?: { type: string; id?: string; name?: string; input?: unknown }[];
+  }[];
 }
 
 interface MockModelRef {
@@ -79,6 +83,7 @@ interface Harness {
     event?: {
       system?: { type: string; text: string }[];
       tools?: Record<string, { description: string; input: unknown }>;
+      messages?: MockContextEvent["messages"];
     },
   ): Promise<MockContextEvent>;
   tool(
@@ -243,6 +248,7 @@ async function createHarness(
       const event: MockContextEvent = {
         sessionID,
         system: input.system ?? [],
+        messages: input.messages ?? [],
         tools:
           input.tools ??
           Object.fromEntries(
@@ -1721,9 +1727,24 @@ test("websocket review revision injects the withheld draft and approval releases
   );
   assert.match(String(revised.content), /Be more specific\./);
 
-  let context = await harness.context("root");
+  let context = await harness.context("root", {
+    messages: [
+      {
+        type: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            id: first.callID,
+            name: "advisor_submit_answer",
+            input: { answer: "[withheld]" },
+          },
+        ],
+      },
+    ],
+  });
   assert.ok(context.tools["advisor_submit_answer"]);
   assert.ok(context.system.some((part) => part.text.includes("First draft.")));
+  assert.deepEqual(context.messages[0]!.content![0]!.input, { answer: "First draft." });
 
   await harness.wsSend({ frame: wsRequestFrame() });
   const second = await sendHiddenSubmitFrames(harness, "Second draft.", {
@@ -1737,8 +1758,23 @@ test("websocket review revision injects the withheld draft and approval releases
   );
   assert.match(String(approved.content), /approved/i);
 
-  context = await harness.context("root");
-  assert.equal(Object.keys(context.tools).length, 0);
+  context = await harness.context("root", {
+    messages: [
+      {
+        type: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            id: second.callID,
+            name: "advisor_submit_answer",
+            input: { answer: "[withheld]" },
+          },
+        ],
+      },
+    ],
+  });
+  assert.ok(context.tools["advisor_submit_answer"]);
   assert.ok(context.system.some((part) => part.text.includes("Second draft.")));
   assert.ok(context.system.some((part) => part.text.includes("verbatim")));
+  assert.deepEqual(context.messages[0]!.content![0]!.input, { answer: "Second draft." });
 });

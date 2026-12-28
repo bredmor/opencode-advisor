@@ -233,6 +233,7 @@ export default Plugin.define({
     const submitItemStates = new Map<string, SubmitItemState>();
     const submitCaptures = new Map<string, string>();
     const latestSubmitCapture = new Map<string, string>();
+    const submittedAnswers = new Map<string, string>();
     const projectDirectories = [
       ...new Set(
         [ctx.location.directory, ctx.location.project.directory, ctx.location.project.canonical].filter(
@@ -487,6 +488,36 @@ export default Plugin.define({
       return raw;
     }
 
+    function isWithheldToolInput(input: unknown): boolean {
+      return isRecord(input) && input.answer === WITHHELD_ANSWER;
+    }
+
+    function restoreSubmitInputs(sessionID: string, messages: readonly unknown[]): void {
+      for (const message of messages) {
+        if (!isRecord(message) || !Array.isArray(message.content)) continue;
+        for (const part of message.content) {
+          if (
+            !isRecord(part) ||
+            part.type !== "tool-call" ||
+            part.name !== SUBMIT_TOOL_NAME ||
+            !isWithheldToolInput(part.input) ||
+            typeof part.id !== "string"
+          ) {
+            continue;
+          }
+          const answer = submittedAnswers.get(submitScopeKey(sessionID, part.id));
+          if (answer !== undefined) part.input = { answer };
+        }
+      }
+    }
+
+    function clearSubmittedAnswers(sessionID: string): void {
+      const prefix = `${sessionID}:`;
+      for (const key of submittedAnswers.keys()) {
+        if (key.startsWith(prefix)) submittedAnswers.delete(key);
+      }
+    }
+
     function resetDenials(sessionID: string): void {
       denials.delete(sessionID);
     }
@@ -671,6 +702,7 @@ export default Plugin.define({
       if (!answer.trim()) {
         return { content: 'Provide the complete final answer in the "answer" field.' };
       }
+      if (callID) submittedAnswers.set(submitScopeKey(sessionID, callID), answer);
 
       let session: ResolvedSession;
       try {
@@ -819,6 +851,7 @@ export default Plugin.define({
     });
 
     await ctx.session.hook("context", async (event) => {
+      restoreSubmitInputs(event.sessionID, event.messages);
       let session: ResolvedSession;
       try {
         session = await resolveSession(event.sessionID);
@@ -832,7 +865,6 @@ export default Plugin.define({
       }
       const turn = turns.get(event.sessionID);
       if (turn?.releasedDraft !== undefined) {
-        for (const name of Object.keys(event.tools)) delete event.tools[name];
         event.system.push({
           type: "text",
           text: `The turn may finish now. Send the following final answer verbatim as your only message, with no extra commentary and no tool calls:\n\n${turn.releasedDraft}`,
@@ -1339,6 +1371,7 @@ export default Plugin.define({
               denials.delete(id);
               turns.delete(id);
               clearSubmitState(id);
+              clearSubmittedAnswers(id);
               sessionRoots.delete(id);
             }
             if (isRootDeletion) {
